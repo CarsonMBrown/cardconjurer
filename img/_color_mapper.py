@@ -8,7 +8,8 @@ Color Map Transfer
 3. Save the map as JSON if you like.
 4. Load one or more Image 3 templates (same layout as Image 2). For each one,
    the colors at the same relative (x, y) spots are sampled and used to
-   repaint Image 1, producing one result image per template.
+   repaint Image 1, producing one result image per template. Image 1's
+   transparency (alpha channel) is carried over to every result.
 
 Requires:  pip install pillow numpy
 Run:       python color_mapper.py
@@ -113,6 +114,15 @@ def text_color_for(rgb):
     return "#000000" if (0.299 * r + 0.587 * g + 0.114 * b) > 140 else "#ffffff"
 
 
+def save_image(img, path):
+    """Save, flattening onto white if the format (JPEG/BMP) has no alpha."""
+    if img.mode == "RGBA" and path.lower().endswith((".jpg", ".jpeg", ".bmp")):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.getchannel("A"))
+        img = bg
+    img.save(path)
+
+
 # --------------------------------------------------------------------------
 # Image preview widget
 # --------------------------------------------------------------------------
@@ -176,9 +186,10 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Color Map Transfer")
-        self.geometry("1150x760")
+        self.geometry("1280x760")
 
         self.img1 = self.img2 = None
+        self.alpha1 = None           # Image 1's alpha channel (PIL 'L'), if it has one
         self.templates = []          # list of (filename, PIL image)
         self.results = []            # parallel to templates: PIL image or None
         self.result = None           # currently displayed result
@@ -188,6 +199,7 @@ class App(tk.Tk):
         self.n_colors = tk.IntVar(value=8)
         self.radius = tk.IntVar(value=2)
         self.keep_detail = tk.BooleanVar(value=False)
+        self.keep_alpha = tk.BooleanVar(value=True)
 
         self._build_ui()
 
@@ -217,6 +229,8 @@ class App(tk.Tk):
                     textvariable=self.radius).pack(side="left", padx=(2, 8))
         ttk.Checkbutton(opts, text="Keep original shading/detail",
                         variable=self.keep_detail).pack(side="left", padx=4)
+        ttk.Checkbutton(opts, text="Use Image 1 transparency",
+                        variable=self.keep_alpha).pack(side="left", padx=4)
 
         act = ttk.Frame(self, padding=6)
         act.pack(fill="x")
@@ -292,20 +306,26 @@ class App(tk.Tk):
         if not path:
             return
         try:
-            img = Image.open(path).convert("RGB")
+            raw = Image.open(path).convert("RGBA")
+            img = raw.convert("RGB")
         except Exception as e:
             messagebox.showerror("Error", f"Could not open image:\n{e}")
             return
+        note = ""
         if which == 1:
+            alpha = raw.getchannel("A")
+            self.alpha1 = alpha if alpha.getextrema()[0] < 255 else None
+            if self.alpha1 is not None:
+                note = " (transparency detected)"
             self.img1 = img
-            self.p1.set_image(img)
+            self.p1.set_image(raw)
             self.palette = None
             self.coords = []
             self.refresh_list()
         elif which == 2:
             self.img2 = img
             self.p2.set_image(img)
-        self.set_status(f"Loaded Image {which}: {img.size[0]}\u00d7{img.size[1]}")
+        self.set_status(f"Loaded Image {which}: {img.size[0]}\u00d7{img.size[1]}{note}")
 
     def build_palette(self):
         if self.img1 is None:
@@ -313,7 +333,14 @@ class App(tk.Tk):
             return
         k = max(2, min(32, self.n_colors.get()))
         self.set_status(f"Clustering Image 1 into {k} colors\u2026")
-        self.palette = kmeans_palette(np.asarray(self.img1), k)
+        arr = np.asarray(self.img1)
+        if self.alpha1 is not None:
+            visible = np.asarray(self.alpha1) > 0
+            if not visible.any():
+                messagebox.showinfo("Empty image", "Image 1 is fully transparent.")
+                return
+            arr = arr[visible]          # ignore invisible pixels when clustering
+        self.palette = kmeans_palette(arr, k)
         self.coords = [None] * len(self.palette)
         self.refresh_list()
         self.set_status(f"Built palette of {len(self.palette)} colors. "
@@ -500,7 +527,10 @@ class App(tk.Tk):
             if detail is not None:
                 out = out + detail
             out = np.clip(np.round(out), 0, 255).astype(np.uint8)
-            self.results[i] = Image.fromarray(out, "RGB")
+            res = Image.fromarray(out, "RGB")
+            if self.keep_alpha.get() and self.alpha1 is not None:
+                res.putalpha(self.alpha1)
+            self.results[i] = res
 
         sel = self.tlist.curselection()
         self.refresh_templates(select=sel[0] if sel else 0)
@@ -521,7 +551,7 @@ class App(tk.Tk):
                                             filetypes=[("PNG", "*.png"),
                                                        ("JPEG", "*.jpg")])
         if path:
-            self.results[sel[0]].save(path)
+            save_image(self.results[sel[0]], path)
             self.set_status(f"Saved result to {path}")
 
     def save_all(self):
@@ -540,7 +570,7 @@ class App(tk.Tk):
                 out = f"{stem}_recolored_{k}.png"
                 k += 1
             used.add(out)
-            res.save(os.path.join(folder, out))
+            save_image(res, os.path.join(folder, out))
         self.set_status(f"Saved {len(ready)} image(s) to {folder}")
 
 
